@@ -1,0 +1,9 @@
+torch>=2.1
+torchvision>=0.16
+transformers>=4.38
+numpy>=1.24
+tqdm>=4.66
+ftfy>=6.1
+regex>=2023.10
+gdown>=5.1
+git+https://github.com/openai/CLIP.git
