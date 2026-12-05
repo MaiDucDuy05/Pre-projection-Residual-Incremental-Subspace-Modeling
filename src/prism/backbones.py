@@ -218,7 +218,7 @@ def extract_features(
     device: str = "cuda",
     batch_size: int = 128,
     num_workers: int = 2,
-    tta: str = "fivecrop",
+    tta: str = "none",
     amp: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, ...]]:
     """Extract normalized Hybrid (``L8..10:512d + L11:768d``) or Pre-Projection (``768d``) features.

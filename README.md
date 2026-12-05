@@ -10,7 +10,7 @@
 
 1. **Làm giàu đầu vào không LLM ([prompts.py](src/prism/prompts.py), [tta.py](src/prism/tta.py)):**
    - **Prompt chuẩn (`clip_auto`):** Dùng $4$ mẫu tên miền chính thức của CLIP cho phân loại tinh (`aircraft`, `cub`, `cars`, `food`) và bộ $80$ mẫu chuẩn OpenAI ImageNet (`clip80`) cho `imagenet_r`, `imagenet_a`, `cifar100`.
-   - **Multi-View TTA (`fivecrop`):** Tạo $5$ góc nhìn xác định trên tensor (ảnh gốc + $4$ góc $0.875\times$ `bicubic`), chuẩn hóa $\ell_2$ từng góc/tầng rồi lấy trung bình.
+   - **Multi-View TTA (tùy chọn, mặc định `none`):** Mặc định trích 1 góc nhìn chuẩn (`--tta none`) để giữ tốc độ tối đa; khi bật `--tta fivecrop` sẽ tạo $5$ góc nhìn xác định trên tensor (ảnh gốc + $4$ góc $0.875\times$ `bicubic`), chuẩn hóa $\ell_2$ từng góc/tầng rồi lấy trung bình.
 2. **Phase 1 — Geometry-Preserving First-Session LoRA ([phase1.py](src/prism/phase1.py)):**
    - Gắn `PRISMLoRALinear` ($r=4, \alpha=8.0$) vào $6$ phép chiếu (`q_proj`, `k_proj`, `v_proj`, `out_proj`, `fc1`, `fc2`) trên toàn bộ $12$ block ViT, huấn luyện duy nhất ở Task 0 bằng `Cosine-CE (20.0)` + phạt độ nhọn PC từ residual EMA ($\lambda_{\text{kurt}} = 0.05$) + phạt dịch chuyển Frobenius tương đối ($\lambda_{\text{disp}} = 1.0$).
    - Gộp đại số `W <- W_0 + s B A` và đóng băng vĩnh viễn sau Task 0 (`0` tham số phụ lúc suy luận, `0.00%` drift).
@@ -52,11 +52,18 @@ pip install -r requirements.txt
 pip install -e .
 ```
 
-### 1. Chạy cấu hình tối ưu mặc định (`PRISM Hybrid 512d+768d` + `FiveCrop`)
+### 1. Chạy cấu hình tối ưu mặc định (`PRISM Hybrid 512d+768d`, `--tta none`)
 ```bash
 prism \
   --dataset aircraft_lamda --archive aircraft --root /tmp/lamda \
   --split test --seed 1993 --amp
+```
+
+Để bật thêm `FiveCrop` TTA nhằm tối đa hóa độ chính xác trên tập phân loại tinh (`--tta fivecrop`):
+```bash
+prism \
+  --dataset aircraft_lamda --archive aircraft --root /tmp/lamda \
+  --tta fivecrop --tta-split both --split test --seed 1993 --amp
 ```
 
 ### 2. Chạy biến thể siêu gọn `PRISM Pre-Projection` (`768d`, `~2 MB` QDA)

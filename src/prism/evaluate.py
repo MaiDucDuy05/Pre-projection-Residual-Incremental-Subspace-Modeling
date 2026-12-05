@@ -119,7 +119,7 @@ def run_cil_experiment(
     layers: Sequence[int] = (8, 9, 10, 11),
     phase1: str = "prism_lora",
     prompt_preset: str = "clip_auto",
-    tta: str = "fivecrop",
+    tta: str = "none",
     tta_split: str = "both",
     layer_snr_thresh: float = 0.40,
     text_logit_weight: float = 0.20,

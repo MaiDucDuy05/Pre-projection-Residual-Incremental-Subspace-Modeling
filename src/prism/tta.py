@@ -18,7 +18,7 @@ _VIEW_COUNTS = {
 }
 
 
-def tta_num_views(mode: str = "fivecrop") -> int:
+def tta_num_views(mode: str = "none") -> int:
     """Return the number of views generated for ``mode``."""
     if mode not in _VIEW_COUNTS:
         raise ValueError(f"Unknown TTA mode {mode!r}; expected one of {TTA_MODES}")
@@ -33,7 +33,7 @@ def _crop_and_resize(x: torch.Tensor, top: int, left: int, ch: int, cw: int) -> 
     return F.interpolate(patch, size=(h, w), mode="bicubic", align_corners=False)
 
 
-def make_tta_views(x: torch.Tensor, mode: str = "fivecrop") -> List[torch.Tensor]:
+def make_tta_views(x: torch.Tensor, mode: str = "none") -> List[torch.Tensor]:
     """Generate deterministic ``(B, C, H, W)`` TTA views from normalized image tensor ``x``.
 
     Modes:

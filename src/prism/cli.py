@@ -30,7 +30,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--layers", nargs="+", type=int, default=[8, 9, 10, 11])
     ap.add_argument("--phase1", default="prism_lora", choices=("prism_lora", "frozen"))
     ap.add_argument("--prompt-preset", default="clip_auto", choices=PROMPT_PRESETS)
-    ap.add_argument("--tta", default="fivecrop", choices=TTA_MODES)
+    ap.add_argument("--tta", default="none", choices=TTA_MODES)
     ap.add_argument("--tta-split", default="both", choices=("both", "test"))
     ap.add_argument("--layer-snr-thresh", type=float, default=0.40)
     ap.add_argument("--text-logit-weight", type=float, default=0.20)

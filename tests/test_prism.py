@@ -228,6 +228,21 @@ def test_end_to_end_tiny_clip_hybrid_and_preproj_with_fivecrop() -> None:
     assert len(res["curve"]) == 2
 
 
+def test_default_tta_is_none() -> None:
+    import inspect
+    from prism.cli import build_parser
+    from prism.evaluate import run_cil_experiment
+    from prism.tta import make_tta_views, tta_num_views
+
+    assert build_parser().get_default("tta") == "none"
+    assert inspect.signature(run_cil_experiment).parameters["tta"].default == "none"
+    assert inspect.signature(extract_features).parameters["tta"].default == "none"
+    assert inspect.signature(make_tta_views).parameters["mode"].default == "none"
+    assert inspect.signature(tta_num_views).parameters["mode"].default == "none"
+    assert tta_num_views() == 1
+    assert len(make_tta_views(torch.randn(2, 3, 16, 16))) == 1
+
+
 def test_wnid_dicts_match_reference() -> None:
     pytest.importorskip("edca_rescqda")
     from edca_rescqda import datasets as edca_ds

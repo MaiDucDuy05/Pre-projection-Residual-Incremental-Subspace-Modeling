@@ -1,6 +1,6 @@
 # Đặc Tả Phương Pháp PRISM (Phase 1 + Phase 2): Pre-projection Residual Incremental Subspace Modeling
 
-> **Phiên bản:** Thống nhất cho **PRISM** (`PRISMLoRA` Phase 1 + `PRISM` Phase 2 `hybrid` / `preproj` + `clip_auto` + `FiveCrop` TTA)  
+> **Phiên bản:** Thống nhất cho **PRISM** (`PRISMLoRA` Phase 1 + `PRISM` Phase 2 `hybrid` / `preproj` + `clip_auto`, tùy chọn `FiveCrop` TTA)  
 > **Mã nguồn cài đặt tương ứng trong gói:**
 > - **Phase 1 (Session-0 PEFT):** [`src/prism/phase1.py`](../src/prism/phase1.py) (`PRISMLoRAConfig`, `PRISMLoRALinear`, `pc_kurtosis_loss`, `adapt_first_session`)
 > - **Phase 2 (Unified Classifier — Hybrid & Pre-Projection Exact):** [`src/prism/classifier.py`](../src/prism/classifier.py) (`PRISM`, `_select_layers_snr`, `_solve_spill_projection`, `_fit_text_ridge_stats`)
@@ -22,7 +22,7 @@ Sau mỗi task $t$, mô hình được đánh giá độ chính xác Top-1 $A_t$
 ### 1.2. Luồng Xử Lý Hai Pha của PRISM
 
 ```text
-Ảnh đầu vào I ──► [Multi-View TTA: FiveCrop (5 góc)] ──► CLIP ViT-B/16 (đã gộp PRISMLoRA Phase 1)
+Ảnh đầu vào I ──► [TTA tùy chọn (mặc định: none; tùy chọn: FiveCrop 5 góc)] ──► CLIP ViT-B/16 (đã gộp PRISMLoRA Phase 1)
                                                                │
                  ┌─────────────────────────────────────────────┴──────────────────────────────────────────────┐
                  ▼                                                                                            ▼
@@ -57,7 +57,7 @@ Prototype văn bản của mỗi lớp $c$ là trung bình cộng chuẩn hóa $
 $$t_c = \operatorname{norm}\!\left(\frac{1}{|\mathcal{P}|}\sum_{p \in \mathcal{P}} \operatorname{norm}\big(E_{\text{txt}}(p(\text{name}_c))\big)\right) \in \mathbb{R}^{d_{\text{txt}}}.$$
 
 ### 2.2. Multi-View Test-Time Augmentation (`FiveCrop`)
-Trong [`src/prism/tta.py`](../src/prism/tta.py), `make_tta_views(x, mode="fivecrop")` thao tác hoàn toàn xác định trên batch tensor chuẩn hóa $X \in \mathbb{R}^{B \times 3 \times H \times W}$ với $5$ chế độ: `none`, `flip`, `multiscale`, **`fivecrop` (mặc định)**, và `tencrop`.
+Trong [`src/prism/tta.py`](../src/prism/tta.py), `make_tta_views(x, mode="none")` thao tác hoàn toàn xác định trên batch tensor chuẩn hóa $X \in \mathbb{R}^{B \times 3 \times H \times W}$ với $5$ chế độ: **`none` (mặc định, 1 góc nhìn)**, `flip`, `multiscale`, `fivecrop` (tùy chọn `--tta fivecrop`), và `tencrop`.
 
 Với **`fivecrop`**, $5$ góc nhìn gồm ảnh gốc $X$ và $4$ góc (`top-left`, `top-right`, `bottom-left`, `bottom-right`) kích thước $\lfloor 0.875 H \rceil \times \lfloor 0.875 W \rceil$ được nội suy `bicubic` (`align_corners=False`) trở lại $(H, W)$. Khi trích đặc trưng qua [`extract_features`](../src/prism/backbones.py), từng góc nhìn $v \in \{1,\dots,V\}$ được mã hóa và chuẩn hóa $\ell_2$ độc lập cho mỗi tầng, lấy trung bình rồi chuẩn hóa $\ell_2$ lần cuối:
 $$u(I) = \operatorname{norm}\!\left(\frac{1}{V}\sum_{v=1}^{V} \operatorname{norm}\big(\phi_{\text{vis}}(I^{(v)})\big)\right).$$
