@@ -125,10 +125,14 @@ Tất cả các head (`PRISM`, `SLDA`, `LR-RGDA`, `RanPAC M=10000`, `CCA-CL`, `N
 
 ### 5.2. Đối chiếu với các phương pháp SOTA đã công bố (LAION-400M, `B0`, `seed=1993`, `A_last` %)
 
-| Method | Aircraft | Cars | CUB | IN-R | **Mean-4** |
-|---|---:|---:|---:|---:|---:|
-| RanPAC (NeurIPS 2023) | 60.28 | 89.98 | 80.49 | 79.78 | 77.63 |
-| SPA (2026) | 61.51 | 90.91 | 81.93 | 79.08 | 78.36 |
-| VIS (2026) | 66.46 | **91.43** | 82.02 | 80.58 | 80.12 |
-| **`PRISM-SD` (`frozen`, no TTA)** | 67.66 | 90.86 | 84.39 | 81.67 | **81.15** (`+1.03` vs VIS) |
-| **`PRISM-SD` (`prism_lora`, no TTA)** | **70.90** | 91.01 | **84.61** | **83.45** | **82.49** (`+2.37` vs VIS) |
+| Method | Aircraft | Cars | CUB | IN-R | CIFAR-100 | Food-101 | **Mean-4** *(Air,Cars,CUB,IMR)* | **Mean-6** |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RanPAC (NeurIPS 2023) | 60.28 | 89.98 | 80.49 | 79.78 | — | — | 77.63 | — |
+| SPA (2026) | 61.51 | 90.91 | 81.93 | 79.08 | — | — | 78.36 | — |
+| VIS (2026) | 66.46 | **91.43** | 82.02 | 80.58 | — | — | 80.12 | — |
+| `PRISM (hybrid, frozen)` | 67.24 | 90.79 | 83.04 | 81.83 | 83.88 | 87.01 | 80.73 | 82.30 |
+| `PRISM (hybrid, prism_lora)` | 70.21 | 91.16 | 83.76 | 83.40 | **86.15** | 86.83 | 82.13 | 83.58 |
+| **`PRISM-SD` (`frozen`, no TTA)** | 67.66 | 90.86 | 84.39 | 81.67 | 83.89 | **87.12** | **81.15** (`+1.03` vs VIS) | 82.60 |
+| **`PRISM-SD` (`prism_lora`, no TTA)** | **70.90** | 91.01 | **84.61** | **83.45** | 86.04 | 86.99 | **82.49** (`+2.37` vs VIS) | **83.83** |
+
+*(Ghi chú: Dấu `—` ở `CIFAR-100` và `Food-101` do bảng SOTA trích từ `04_experiments.tex` hiện mới ghi nhận 4 tập `Aircraft, Cars, CUB, IN-R` cho `RanPAC`, `SPA`, `VIS`; trong khi `PRISM` và `PRISM-SD` đã chạy đầy đủ cả 6 tập.)*
