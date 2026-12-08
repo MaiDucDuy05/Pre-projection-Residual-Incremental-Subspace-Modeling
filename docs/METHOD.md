@@ -1,10 +1,10 @@
-# Đặc Tả Phương Pháp PRISM (Phase 1 + Phase 2): Pre-projection Residual Incremental Subspace Modeling
+# Đặc Tả Phương Pháp PRISM & PRISM-SD (Phase 1 + Phase 2): Pre-projection Residual Incremental Subspace Modeling
 
-> **Phiên bản:** Thống nhất cho **PRISM** (`PRISMLoRA` Phase 1 + `PRISM` Phase 2 `hybrid` / `preproj` + `clip_auto`, tùy chọn `FiveCrop` TTA)  
+> **Phiên bản:** Thống nhất cho **PRISM** & **PRISM-SD** (`PRISMLoRA` Phase 1 + `PRISM` Phase 2 `spatial_depth` / `hybrid` / `preproj` + `clip_auto`, tùy chọn `FiveCrop` TTA)  
 > **Mã nguồn cài đặt tương ứng trong gói:**
 > - **Phase 1 (Session-0 PEFT):** [`src/prism/phase1.py`](../src/prism/phase1.py) (`PRISMLoRAConfig`, `PRISMLoRALinear`, `pc_kurtosis_loss`, `adapt_first_session`)
-> - **Phase 2 (Unified Classifier — Hybrid & Pre-Projection Exact):** [`src/prism/classifier.py`](../src/prism/classifier.py) (`PRISM`, `_select_layers_snr`, `_solve_spill_projection`, `_fit_text_ridge_stats`)
-> - **Backbones & Feature Extractor:** [`src/prism/backbones.py`](../src/prism/backbones.py) (`extract_features`, `load_hf_openai_clip`, `load_open_clip_as_hf`)
+> - **Phase 2 (Unified Classifier — Spatial-Depth, Hybrid & Pre-Projection Exact):** [`src/prism/classifier.py`](../src/prism/classifier.py) (`PRISM`, `_select_layers_snr`, `_solve_spill_projection`, `_fit_text_ridge_stats`)
+> - **Backbones & Feature Extractor:** [`src/prism/backbones.py`](../src/prism/backbones.py) (`extract_features`, `_cls_to_patch_attention`, `_ortho_fgbg_patch_pool`, `load_hf_openai_clip`, `load_open_clip_as_hf`)
 > - **Prompt & Multi-View TTA (Zero-LLM):** [`src/prism/prompts.py`](../src/prism/prompts.py) (`get_clip_prompt_templates`, `CLIP80_PROMPT_TEMPLATES`, `CLIP_DOMAIN_PROMPT_TEMPLATES`) và [`src/prism/tta.py`](../src/prism/tta.py) (`make_tta_views`, `TTA_MODES`)
 
 ---
@@ -24,15 +24,15 @@ Sau mỗi task $t$, mô hình được đánh giá độ chính xác Top-1 $A_t$
 ```text
 Ảnh đầu vào I ──► [TTA tùy chọn (mặc định: none; tùy chọn: FiveCrop 5 góc)] ──► CLIP ViT-B/16 (đã gộp PRISMLoRA Phase 1)
                                                                │
-                 ┌─────────────────────────────────────────────┴──────────────────────────────────────────────┐
-                 ▼                                                                                            ▼
-      Chế độ `preproj` (`~2 MB`)                                                                 Chế độ `hybrid` (mặc định)
-  CLS sau `post_layernorm` tại L11 (768d)                                          [L8, L9, L10 (512d proj); L11 (768d pre-proj)] = 2304d
-        │                                                                                                     │
-        ▼                                                                                                     ▼
-  Exact Scatter (S_{2,c} 768×768 chính xác)                                        Cổng Layer-SNR (Schur) + Chan Low-Rank SVD (k=16) + τ_c
-        │                                                                                                     │
-        └─────────────────────────────────────────────────────► PRISM ◄───────────────────────────────────────┘
+         ┌─────────────────────────────────────────────────────┼─────────────────────────────────────────────────────┐
+         ▼                                                     ▼                                                     ▼
+   `preproj` (`~2 MB`)                                 `hybrid` (2304d)                                    **`PRISM-SD` (`spatial_depth`, 2560d)**
+CLS L11 `post_LN` (768d)                   [L8..L10 (512d); L11 (768d)]                   [Ortho-FGBG49 Patch (768d); L9,L10 (512d); L11 (768d)]
+         │                                                     │                                                     │
+         ▼                                                     ▼                                                     ▼
+Exact Scatter (768×768)                         Cổng Layer-SNR (Schur) + Chan Low-Rank SVD (k=16) + τ_c
+         │                                                     │                                                     │
+         └─────────────────────────────────────────────────────┴──────────────────────► PRISM ◄──────────────────────┘
                                                         ├─ Nhánh CCA điều chuẩn mật độ (ε_X bất biến chiều)
                                                         ├─ Nhánh trực giao sạch b_clean (rank ≤ K-1) + Spill Gate
                                                         ├─ QDA co rút + Equinorm NC + Wishart log-det (0.25)
@@ -88,15 +88,24 @@ Huấn luyện $10$ epoch bằng AdamW (`lr = 1e-4` cho LoRA, `head_lr = 5e-3`, 
 
 ---
 
-## 4. Phase 2: Biểu Diễn Pre-Projection / Hybrid & Bộ Phân Loại `PRISM`
+## 4. Phase 2: Biểu Diễn Không Gian–Chiều Sâu (`PRISM-SD`) / Hybrid / Pre-Projection & Bộ Phân Loại `PRISM`
 
-### 4.1. Hai Chế Độ Biểu Diễn Trong Cùng Một Mô Hình
+### 4.1. Ba Chế Độ Biểu Diễn Trong Cùng Một Mô Hình
 - **Pre-Projection đơn tầng (`mode="preproj"`, `768d`):** Đọc trực tiếp vector CLS sau `vision_model.post_layernorm` ($d = 768$) trước `visual_projection`, giữ lại toàn bộ $256$ chiều chi tiết thị giác bị `visual_projection` ($768 \to 512$) nén bỏ. Sử dụng hiệp phương sai đầy đủ chính xác (`cov_mode="exact"`, `~2 MB`).
-- **Đa tầng lai bất đối xứng (`mode="hybrid"`, `2304d`, mặc định):** Kết hợp các tầng trung gian $L_8, L_9, L_{10}$ sau `visual_projection` ($512\text{d}$ mỗi tầng) với tầng cuối $L_{11}$ pre-projection ($768\text{d}$). Mỗi khối tầng được chuẩn hóa $\ell_2$ riêng rồi ghép nối với hệ số $1/\sqrt{M}$ ($M = 4$):
+- **Đa tầng lai bất đối xứng (`mode="hybrid"`, `2304d`):** Kết hợp các tầng trung gian $L_8, L_9, L_{10}$ sau `visual_projection` ($512\text{d}$ mỗi tầng) với tầng cuối $L_{11}$ pre-projection ($768\text{d}$). Mỗi khối tầng được chuẩn hóa $\ell_2$ riêng rồi ghép nối với hệ số $1/\sqrt{M}$ ($M = 4$):
   $$x_{\text{hyb}} = \frac{1}{\sqrt{M}}\Big[u^{(8)}_{512};\; u^{(9)}_{512};\; u^{(10)}_{512};\; u^{(11)}_{768}\Big] \in \mathbb{R}^{2304}.$$
+- **Không gian–Chiều sâu khử nền — `PRISM-SD` (`mode="spatial_depth"`, `2560d`):** Trong **cùng một lần forward** của ViT, trích thêm đặc trưng không gian $768\text{d}$ từ $N$ patch tokens sau `post_layernorm` tại tầng cuối $L_{\text{last}}$ (`L11`, $N=196$) và loại bỏ `L8` (vốn luôn có $\widehat{\mathrm{SNR}} < 0.40$):
+  1. Chuẩn hóa từng patch để chặn token ngoại lai/register: $u_i = \operatorname{norm}\big(\operatorname{LN}_{\text{post}}(h_{11}^{\text{patch}, i})\big) \in \mathbb{R}^{768}$.
+  2. Tính xác suất attention trung bình qua $H$ head từ `[CLS]` tới $N$ patches ở $L_{11}$: $a \in \mathbb{R}^{N}$.
+  3. Gom vùng nổi bật Top-$25\%$ ($k_{\text{fg}} = \lfloor N/4 \rfloor = 49$) theo trọng số attention $\tilde{a}_i$ và vùng nền Bottom-$50\%$ ($k_{\text{bg}} = \lfloor N/2 \rfloor = 98$) theo trung bình đều:
+     $$u_{\text{fg}} = \operatorname{norm}\!\left(\sum_{i \in \text{Top-}k_{\text{fg}}(a)} \tilde{a}_i\, u_i\right), \qquad u_{\text{bg}} = \operatorname{norm}\!\left(\frac{1}{k_{\text{bg}}}\sum_{j \in \text{Bot-}k_{\text{bg}}(a)} u_j\right).$$
+  4. Khử nền Gram-Schmidt một phía (chỉ loại thành phần dương trùng hướng nền, tránh bơm nhiễu vào tập fine-grained):
+     $$p_{\text{sd}} = \operatorname{norm}\!\left(u_{\text{fg}} - \max\!\left(0,\, \langle u_{\text{fg}}, u_{\text{bg}} \rangle\right)\, u_{\text{bg}}\right) \in \mathbb{R}^{768}.$$
+  5. Ghép $4$ khối ($M = 4$) đặt `L11_[CLS]` làm mỏ neo ở cuối:
+     $$x_{\text{sd}} = \frac{1}{\sqrt{4}}\Big[p_{\text{sd}}\,(768);\; u^{(9)}_{512};\; u^{(10)}_{512};\; u^{(11)}_{768}\Big] \in \mathbb{R}^{2560}.$$
 
-### 4.2. Cổng Chọn Tầng Theo Schur Layer-SNR (`_select_layers_snr`)
-Với $M > 1$, thuật toán đánh giá mức thông tin *không trùng lặp* của từng tầng $\ell \in \{0,\dots,M-2\}$ ngay trên các tổng cộng dồn $(G_{XX}, s_{1,c}, n_c)$ (không cần `VAL`):
+### 4.2. Cổng Chọn Khối Theo Schur Layer-SNR (`_select_layers_snr`)
+Với $M > 1$, thuật toán đánh giá mức thông tin *không trùng lặp* của từng khối $\ell \in \{0,\dots,M-2\}$ (gồm cả khối không gian $p_{\text{sd}}$ trong `PRISM-SD` và các tầng trung gian) ngay trên các tổng cộng dồn $(G_{XX}, s_{1,c}, n_c)$ (không cần `VAL`):
 $$W_\ell = \left(\Sigma_{\text{last,last}} + \frac{\epsilon_{\text{base}}}{M} I_{d_{\text{last}}}\right)^{-1} \Sigma_{\text{last},\ell},$$
 $$\tilde{\mu}_c^{(\ell)} = (\mu_c^{(\ell)} - \bar{x}^{(\ell)}) - (\mu_c^{(\text{last})} - \bar{x}^{(\text{last})}) W_\ell, \qquad F_{\text{tr}}(\ell \mid L_{\text{last}}) = \frac{\operatorname{tr}\!\big(\Sigma_B^{\text{res}}(\ell)\big)}{\operatorname{tr}\!\big(\Sigma_W^{\text{res}}(\ell)\big)},$$
 $$\widehat{\mathrm{SNR}}_{\ell \mid L_{\text{last}}} = \max\!\left(0,\; 1 - \frac{\overline{1/n_c}}{F_{\text{tr}}(\ell \mid L_{\text{last}})}\right), \qquad \overline{1/n_c} = \frac{1}{K}\sum_{c=1}^{K}\frac{1}{n_c}.$$
@@ -113,7 +122,7 @@ Phân rã $P_\perp \Sigma_B^{\text{clean}} P_\perp$, chặt tối đa $\min(D_{\
 $$c_{\text{scale}} = \sqrt{\frac{\overline{\rho_r^2}}{\overline{w_{\text{sel}}}}}, \qquad w_{\text{decay}, j} = \sqrt{\frac{w_{\text{raw}, j}}{\overline{w_{\text{raw}}}}}, \qquad G_{\text{full}} = \big[G_{\text{cca}},\; \gamma c_{\text{scale}} U_{\text{sel}} \operatorname{diag}(w_{\text{decay}})\big].$$
 
 ### 4.4. QDA Thống Nhất & Vận Chuyển Hiệp Phương Sai Bậc Thấp Kiểu Chan
-Trong chế độ `hybrid` (`cov_mode="lowrank"`), mỗi lớp lưu nhân tử bậc thấp $U_c \in \mathbb{R}^{D \times k_c}$ ($k_c \le 16$) gộp tuần tự theo cầu trung bình Chan (1983), trong khi toàn bộ $\Sigma_W$ và $\Sigma_{\text{pool}, z}$ dùng $G_{XX}$ chính xác; ở `preproj` (`cov_mode="exact"`), ma trận $S_{2,c}$ hoàn toàn chính xác. Hệ số co rút, Ridge, tâm cầu và điểm số QDA:
+Trong chế độ `hybrid` / `spatial_depth` (`cov_mode="lowrank"`), mỗi lớp lưu nhân tử bậc thấp $U_c \in \mathbb{R}^{D \times k_c}$ ($k_c \le 16$) gộp tuần tự theo cầu trung bình Chan (1983), trong khi toàn bộ $\Sigma_W$ và $\Sigma_{\text{pool}, z}$ dùng $G_{XX}$ chính xác; ở `preproj` (`cov_mode="exact"`), ma trận $S_{2,c}$ hoàn toàn chính xác. Hệ số co rút, Ridge, tâm cầu và điểm số QDA:
 $$\alpha(\bar{n}) = \min\!\left(0.92,\; \max\!\left(0.65,\; 1.0 - 0.4\frac{\bar{n}}{\bar{n} + 100.0}\right)\right), \qquad \Sigma_c = (1 - \alpha) S_{c,z} + \alpha \Sigma_{\text{pool}, z} + 0.08 \frac{\operatorname{tr}(\cdot)}{r_{\text{tot}}} I,$$
 $$\tilde{\mu}_c = \bar{\tau}\frac{\mu_c}{\|\mu_c\|_2}, \qquad s_{\text{vis}, c}(x) = -0.25 \log|\Sigma_c| - \frac{1}{2}(z(x) - \tilde{\mu}_{c,z})^\top \Sigma_c^{-1}(z(x) - \tilde{\mu}_{c,z}).$$
 

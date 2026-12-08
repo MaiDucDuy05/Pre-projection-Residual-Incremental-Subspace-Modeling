@@ -73,9 +73,13 @@ def evaluate_cil_stream(
     }
     if model.last_kept_layers:
         if len(model.last_kept_layers) == 1 and len(model.layer_dims_cfg or ()) == 1:
-            out["kept_layers"] = [int(layer_indices[-1])]
+            last_lbl = layer_indices[-1]
+            out["kept_layers"] = [last_lbl if isinstance(last_lbl, str) else int(last_lbl)]
         else:
-            out["kept_layers"] = [int(layer_indices[i]) for i in model.last_kept_layers]
+            out["kept_layers"] = [
+                layer_indices[i] if isinstance(layer_indices[i], str) else int(layer_indices[i])
+                for i in model.last_kept_layers
+            ]
     if model.last_layer_snrs:
         out["layer_snrs"] = [float(v) for v in model.last_layer_snrs]
     return out
@@ -116,7 +120,7 @@ def run_cil_experiment(
     increment: Optional[int] = None,
     val_frac: float = 0.15,
     mode: str = "hybrid",
-    layers: Sequence[int] = (8, 9, 10, 11),
+    layers: Optional[Sequence[int]] = None,
     phase1: str = "prism_lora",
     prompt_preset: str = "clip_auto",
     tta: str = "none",
@@ -174,14 +178,19 @@ def run_cil_experiment(
         info = {"trainable_params": 0, "inference_extra_params": 0, "final_loss": 0.0}
     adapt_s = round(time.time() - t_ad, 1)
 
+    if layers is None:
+        eff_layers: Tuple[int, ...] = (9, 10, 11) if mode == "spatial_depth" else (8, 9, 10, 11)
+    else:
+        eff_layers = tuple(int(v) for v in layers)
+
     t_ex = time.time()
     tr_tta = tta if tta_split == "both" else "none"
     x_tr, y_tr, layer_dims = extract_features(
-        clip, fit_ds, mode=mode, layer_indices=layers, device=dev,
+        clip, fit_ds, mode=mode, layer_indices=eff_layers, device=dev,
         batch_size=batch_size, num_workers=workers, tta=tr_tta, amp=amp,
     )
     x_te, y_te, _ = extract_features(
-        clip, ev_ds, mode=mode, layer_indices=layers, device=dev,
+        clip, ev_ds, mode=mode, layer_indices=eff_layers, device=dev,
         batch_size=batch_size, num_workers=workers, tta=tta, amp=amp,
     )
     extract_s = round(time.time() - t_ex, 1)
@@ -204,7 +213,8 @@ def run_cil_experiment(
         text_logit_gate=text_logit_gate,
         text_embeddings=txt,
     )
-    metrics = evaluate_cil_stream(clf, tr_x, tr_y, te_x, te_y, txt, layer_indices=layers)
+    kept_labels: Sequence[Any] = ("patch", *eff_layers) if mode == "spatial_depth" else eff_layers
+    metrics = evaluate_cil_stream(clf, tr_x, tr_y, te_x, te_y, txt, layer_indices=kept_labels)
     cls_s = round(time.time() - t_cls, 1)
 
     result: Dict[str, Any] = {
@@ -212,7 +222,7 @@ def run_cil_experiment(
         "config": {
             "dataset": dataset, "split": split, "seed": seed,
             "initial_increment": init_inc, "increment": inc,
-            "mode": mode, "layers": list(layers), "phase1": phase1,
+            "mode": mode, "layers": list(eff_layers), "phase1": phase1,
             "prompt_preset": prompt_preset, "tta": tta, "tta_split": tta_split,
             "layer_snr_thresh": layer_snr_thresh, "text_logit_weight": text_logit_weight,
             "text_logit_gate": text_logit_gate, "rank_k": rank_k, "amp": amp,

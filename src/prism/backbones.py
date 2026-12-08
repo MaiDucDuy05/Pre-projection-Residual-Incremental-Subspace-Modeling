@@ -210,6 +210,43 @@ def load_open_clip_as_hf(
 
 
 @torch.no_grad()
+def _cls_to_patch_attention(block: nn.Module, hs_in: torch.Tensor) -> torch.Tensor:
+    """Compute head-averaged ``[CLS] -> patch`` attention weights ``(B, N_patches)``."""
+    h_in = block.layer_norm1(hs_in)
+    sa = block.self_attn
+    n_heads = int(sa.num_heads)
+    head_dim = int(sa.head_dim)
+    scale = float(getattr(sa, "scale", head_dim ** -0.5))
+    bsz, seq_len, _ = h_in.shape
+    q_cls = sa.q_proj(h_in[:, :1, :]).view(bsz, 1, n_heads, head_dim).transpose(1, 2)
+    k_all = sa.k_proj(h_in).view(bsz, seq_len, n_heads, head_dim).transpose(1, 2)
+    attn_logits = torch.matmul(q_cls, k_all.transpose(-1, -2)) * scale
+    attn_probs = F.softmax(attn_logits.float(), dim=-1)
+    return attn_probs.mean(dim=1)[:, 0, 1:]
+
+
+@torch.no_grad()
+def _ortho_fgbg_patch_pool(patch_feats: torch.Tensor, attn: torch.Tensor) -> torch.Tensor:
+    """Pool Top-25% salient patches and de-bias via positive Gram-Schmidt onto Bottom-50% bg."""
+    u = F.normalize(patch_feats.float(), dim=-1)
+    n_patches = u.shape[1]
+    k_fg = max(1, n_patches // 4)
+    k_bg = max(1, n_patches // 2)
+
+    w_top, idx_top = torch.topk(attn.float(), k=k_fg, dim=1, largest=True)
+    w_norm = w_top / w_top.sum(dim=1, keepdim=True).clamp_min(1e-8)
+    idx_fg_exp = idx_top.unsqueeze(-1).expand(-1, -1, u.shape[-1])
+    u_fg = F.normalize((torch.gather(u, dim=1, index=idx_fg_exp) * w_norm.unsqueeze(-1)).sum(dim=1), dim=-1)
+
+    _, idx_bg = torch.topk(attn.float(), k=k_bg, dim=1, largest=False)
+    idx_bg_exp = idx_bg.unsqueeze(-1).expand(-1, -1, u.shape[-1])
+    u_bg = F.normalize(torch.gather(u, dim=1, index=idx_bg_exp).mean(dim=1), dim=-1)
+
+    proj = (u_fg * u_bg).sum(dim=-1, keepdim=True).clamp_min(0.0)
+    return F.normalize(u_fg - proj * u_bg, dim=-1)
+
+
+@torch.no_grad()
 def extract_features(
     clip_model: nn.Module,
     dataset,
@@ -221,13 +258,13 @@ def extract_features(
     tta: str = "none",
     amp: bool = False,
 ) -> Tuple[torch.Tensor, torch.Tensor, Tuple[int, ...]]:
-    """Extract normalized Hybrid (``L8..10:512d + L11:768d``) or Pre-Projection (``768d``) features.
+    """Extract normalized ``hybrid``, ``preproj``, or ``spatial_depth`` (PRISM-SD) features.
 
-    Single ViT forward pass per TTA view; each layer block is unit-normalized per view,
+    Single ViT forward pass per TTA view; each block is unit-normalized per view,
     averaged across views, and unit-normalized again prior to concatenation.
     """
-    if mode not in ("hybrid", "preproj"):
-        raise ValueError(f"Unknown extraction mode {mode!r}; expected 'hybrid' or 'preproj'")
+    if mode not in ("hybrid", "preproj", "spatial_depth"):
+        raise ValueError(f"Unknown extraction mode {mode!r}; expected 'hybrid', 'preproj', or 'spatial_depth'")
     if not hasattr(clip_model, "vision_model") or not hasattr(clip_model, "visual_projection"):
         raise TypeError(f"Feature extraction requires HF CLIPModel; got {type(clip_model).__name__}")
     idxs = [int(i) for i in layer_indices]
@@ -240,7 +277,12 @@ def extract_features(
     proj = clip_model.visual_projection
     d_proj = vision_proj_dim(clip_model)
     d_pre = vision_hidden_dim(clip_model)
-    layer_dims: Tuple[int, ...] = (d_pre,) if mode == "preproj" else tuple([d_proj] * (len(idxs) - 1) + [d_pre])
+    if mode == "preproj":
+        layer_dims: Tuple[int, ...] = (d_pre,)
+    elif mode == "spatial_depth":
+        layer_dims = (d_pre,) + tuple([d_proj] * (len(idxs) - 1) + [d_pre])
+    else:
+        layer_dims = tuple([d_proj] * (len(idxs) - 1) + [d_pre])
 
     chunks: List[torch.Tensor] = []
     labs: List[torch.Tensor] = []
@@ -261,11 +303,16 @@ def extract_features(
                 feat = F.normalize(feat, dim=-1)
             chunks.append(feat)
         else:
+            last_li = idxs[-1]
             acc_blocks: Optional[List[torch.Tensor]] = None
             for xv in views:
                 with _amp_ctx(device, amp):
                     hs = vm(pixel_values=xv.to(device), output_hidden_states=True).hidden_states
                     per_block: List[torch.Tensor] = []
+                    if mode == "spatial_depth":
+                        attn_last = _cls_to_patch_attention(vm.encoder.layers[last_li], hs[last_li])
+                        p_post = vm.post_layernorm(hs[last_li + 1][:, 1:, :]).float()
+                        per_block.append(_ortho_fgbg_patch_pool(p_post, attn_last).cpu())
                     for pos, li in enumerate(idxs):
                         cls_tok = vm.post_layernorm(hs[li + 1][:, 0])
                         if pos == len(idxs) - 1:

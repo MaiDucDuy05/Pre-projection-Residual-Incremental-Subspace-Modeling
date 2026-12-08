@@ -280,3 +280,45 @@ def test_real_val_cache_regression() -> None:
         layer_indices=(8, 9, 10, 11),
     )
     assert abs(res["A_last"] - 65.00) < 1e-2
+
+
+def test_spatial_depth_mode_tiny_clip_and_fivecrop() -> None:
+    from prism.cli import build_parser
+
+    torch.manual_seed(77)
+    clip = _make_tiny_hf_clip()
+    imgs = torch.randn(16, 3, 32, 32)
+    labs = torch.arange(4).repeat_interleave(4)
+    ds = TensorDataset(imgs, labs)
+    txt = F.normalize(torch.randn(4, 16), dim=-1)
+
+    for tta_mode in ("none", "fivecrop"):
+        x_sd, y_sd, dims_sd = extract_features(
+            clip, ds, mode="spatial_depth", layer_indices=(3, 4, 5), device="cpu",
+            batch_size=8, num_workers=0, tta=tta_mode,
+        )
+        assert dims_sd == (24, 16, 16, 24)
+        assert x_sd.shape == (16, 80)
+        assert torch.isfinite(x_sd).all()
+        for blk in torch.split(x_sd, list(dims_sd), dim=1):
+            assert torch.allclose(blk.norm(dim=-1), torch.ones(16), atol=1e-5)
+
+    clf = PRISM(
+        feat_dim=sum(dims_sd), layer_dims=dims_sd, rank_k=4,
+        layer_snr_thresh=0.0, text_logit_gate="joint", text_embeddings=txt,
+    )
+    res = evaluate_cil_stream(
+        clf,
+        [x_sd[y_sd < 2], x_sd[y_sd >= 2]],
+        [y_sd[y_sd < 2], y_sd[y_sd >= 2]],
+        [x_sd[y_sd < 2], x_sd[y_sd >= 2]],
+        [y_sd[y_sd < 2], y_sd[y_sd >= 2]],
+        txt,
+        layer_indices=("patch", 3, 4, 5),
+    )
+    assert res["kept_layers"] == ["patch", 3, 4, 5]
+    assert 0.0 <= res["A_last"] <= 100.0
+
+    args = build_parser().parse_args(["--dataset", "aircraft_lamda", "--root", "data", "--mode", "spatial_depth"])
+    assert args.mode == "spatial_depth"
+    assert args.layers is None
