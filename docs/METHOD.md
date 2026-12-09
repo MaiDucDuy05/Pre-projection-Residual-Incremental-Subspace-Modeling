@@ -2,7 +2,7 @@
 
 > **Phiên bản:** Thống nhất cho **PRISM** & **PRISM-SD** (`PRISMLoRA` Phase 1 + `PRISM` Phase 2 `spatial_depth` / `hybrid` / `preproj` + `clip_auto`, tùy chọn `FiveCrop` TTA)  
 > **Mã nguồn cài đặt tương ứng trong gói:**
-> - **Phase 1 (Session-0 PEFT):** [`src/prism/phase1.py`](../src/prism/phase1.py) (`PRISMLoRAConfig`, `PRISMLoRALinear`, `pc_kurtosis_loss`, `adapt_first_session`)
+> - **Phase 1 (Session-0 PEFT):** [`src/prism/phase1.py`](../src/prism/phase1.py) (`PRISMLoRAConfig`, `PRISMLoRALinear`, `adapt_first_session`)
 > - **Phase 2 (Unified Classifier — Spatial-Depth, Hybrid & Pre-Projection Exact):** [`src/prism/classifier.py`](../src/prism/classifier.py) (`PRISM`, `_select_layers_snr`, `_solve_spill_projection`, `_fit_text_ridge_stats`)
 > - **Backbones & Feature Extractor:** [`src/prism/backbones.py`](../src/prism/backbones.py) (`extract_features`, `_cls_to_patch_attention`, `_ortho_fgbg_patch_pool`, `load_hf_openai_clip`, `load_open_clip_as_hf`)
 > - **Prompt & Multi-View TTA (Zero-LLM):** [`src/prism/prompts.py`](../src/prism/prompts.py) (`get_clip_prompt_templates`, `CLIP80_PROMPT_TEMPLATES`, `CLIP_DOMAIN_PROMPT_TEMPLATES`) và [`src/prism/tta.py`](../src/prism/tta.py) (`make_tta_views`, `TTA_MODES`)
@@ -72,17 +72,9 @@ Phase 1 chỉ chạy một lần duy nhất trên dữ liệu của tác vụ đ
 Cấu hình mặc định `PRISMLoRAConfig` trong [`src/prism/phase1.py`](../src/prism/phase1.py) gắn các khối `PRISMLoRALinear` có hạng $r = 4$, hệ số $\alpha = 8.0$ (tỷ lệ $\text{scaling} = \alpha / r = 2.0$) lên **tất cả $6$ lớp tuyến tính** trong mỗi block (`q_proj`, `k_proj`, `v_proj`, `out_proj`, `fc1`, `fc2`) trên toàn bộ $L = 12$ block của `vision_model`:
 $$W_{\text{eff}} = W_0 + s\, B A, \qquad s = \frac{\alpha}{r} = 2.0.$$
 
-### 3.2. Hàm Mất Mát Bảo Toàn Hình Học (Gaussian Kurtosis + Frobenius Displacement)
-Đầu phân loại tạm thời $H \in \mathbb{R}^{|\mathcal{C}_0| \times d}$ được khởi tạo trực tiếp từ vector text chuẩn hóa của $\mathcal{C}_0$ (`init_head="text"`). Hàm mất mát tối ưu trên $\mathcal{T}_0$ gồm:
-$$\mathcal{L}_{\text{Phase1}} = \mathcal{L}_{\text{cos-CE}} + \lambda_{\text{kurt}}\,\mathcal{L}_{\text{kurt}} + \lambda_{\text{disp}}\,\mathcal{L}_{\text{disp}}, \qquad (\lambda_{\text{kurt}} = 0.05,\; \lambda_{\text{disp}} = 1.0).$$
-
-1. **Cosine Cross-Entropy ($\mathcal{L}_{\text{cos-CE}}$):** tính trên đặc trưng chuẩn hóa $\ell_2$ và trọng số head chuẩn hóa $\ell_2$ với $\kappa = 20.0$: $\text{logits}_{i,c} = 20.0 \cdot \langle f_i,\; \operatorname{norm}(h_c) \rangle$.
-2. **Phạt độ nhọn theo thành phần chính từ tâm EMA ($\mathcal{L}_{\text{kurt}}$):**
-   Duy trì tâm EMA $\mu_c^{\text{EMA}}$ (động lượng $0.9$) trên đặc trưng đã tách gradient để tạo phần dư $r_i = f_i - \mu_{y_i}^{\text{EMA}}$, $R \in \mathbb{R}^{B \times d}$. Tìm $k \le \min(8, B-1, d)$ hướng chính $V_k$ từ phân rã trị riêng $R R^\top$ (dừng gradient, $\lambda_{\text{ev}} > 10^{-8}$), chiếu $P = R V_k$, chuẩn hóa $\hat{\sigma}_j = \sqrt{\frac{1}{B}\sum_i P_{ij}^2 + 10^{-5}}$, tính mô-men bậc 4 $m_{4,j} = \frac{1}{B}\sum_i (P_{ij}/\hat{\sigma}_j)^4$, và kéo về phân phối Gauss ($m_4 = 3.0$):
-   $$\mathcal{L}_{\text{kurt}} = \frac{1}{k}\sum_{j=1}^{k} \operatorname{SmoothL1}\!\left(m_{4,j},\; 3.0;\; \beta = 2.0\right).$$
-3. **Phạt dịch chuyển Frobenius tương đối ($\mathcal{L}_{\text{disp}}$):**
-   Tính chính xác trong $O(r^2 d)$ qua đồng nhất thức vết:
-   $$\mathcal{L}_{\text{disp}} = \frac{1}{|\mathcal{M}|}\sum_{m \in \mathcal{M}} \frac{\|\Delta W_m\|_F^2}{\|W_{0,m}\|_F^2} = \frac{1}{|\mathcal{M}|}\sum_{m \in \mathcal{M}} \frac{s^2 \sum \big((B_m^\top B_m) \odot (A_m A_m^\top)\big)}{\|W_{0,m}\|_F^2}.$$
+### 3.2. Hàm Mất Mát Khởi Tạo Ngữ Nghĩa (`CE_text`)
+Đầu phân loại tạm thời $H \in \mathbb{R}^{|\mathcal{C}_0| \times d}$ được khởi tạo trực tiếp từ vector text chuẩn hóa của $\mathcal{C}_0$ (`init_head="text"`). Hàm mất mát tối ưu trên $\mathcal{T}_0$ dùng thuần **Cosine Cross-Entropy** trên đặc trưng chuẩn hóa $\ell_2$ và trọng số head chuẩn hóa $\ell_2$ với $\kappa = 20.0$:
+$$\mathcal{L}_{\text{Phase1}} = \mathcal{L}_{\text{cos-CE}}, \qquad \text{logits}_{i,c} = 20.0 \cdot \langle f_i,\; \operatorname{norm}(h_c) \rangle.$$
 
 Huấn luyện $10$ epoch bằng AdamW (`lr = 1e-4` cho LoRA, `head_lr = 5e-3`, `weight_decay = 0.0`, `batch_size = 64`) với `CosineAnnealingLR`. Kết thúc $\mathcal{T}_0$, mọi trọng số LoRA được gộp thẳng vào ma trận gốc ($W_m \leftarrow W_{0,m} + s B_m A_m$), hủy bỏ head tạm và đóng băng toàn bộ mô hình (`0` tham số phụ lúc suy luận, `0%` drift).
 

@@ -1,4 +1,4 @@
-"""Phase 1: Geometry-Preserving First-Session LoRA for PRISM (CLIP ViT-B/16)."""
+"""Phase 1: First-Session Text-Initialized LoRA (CE_text) for PRISM (CLIP ViT-B/16)."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from .backbones import encode_image, vision_hidden_dim, vision_layers, vision_pr
 
 @dataclass
 class PRISMLoRAConfig:
-    """Configuration for Geometry-Preserving First-Session LoRA Adaptation in PRISM."""
+    """Configuration for First-Session Text-Initialized LoRA Adaptation in PRISM."""
 
     targets: Tuple[str, ...] = ("q_proj", "k_proj", "v_proj", "out_proj", "fc1", "fc2")
     rank: int = 4
@@ -29,15 +29,11 @@ class PRISMLoRAConfig:
     weight_decay: float = 0.0
     logit_scale: float = 20.0
     init_head: str = "text"
-    disp_weight: float = 1.0
-    kurt_weight: float = 0.05
-    kurt_top_k: int = 8
-    ema_momentum: float = 0.9
     pre_projection: bool = False
 
 
 class PRISMLoRALinear(nn.Module):
-    """Low-rank residual wrapper supporting exact O(r^2 d) Frobenius displacement & 0-overhead merge."""
+    """Low-rank residual wrapper supporting exact 0-overhead algebraic merge."""
 
     def __init__(self, base: nn.Linear, rank: int = 4, alpha: float = 8.0) -> None:
         super().__init__()
@@ -46,19 +42,9 @@ class PRISMLoRALinear(nn.Module):
         self.scaling = float(alpha) / float(rank)
         out_f, in_f = base.weight.shape
         device, dtype = base.weight.device, torch.float32
-        with torch.no_grad():
-            w0_sq = float(base.weight.detach().float().pow(2).sum().clamp_min(1e-8))
-        self.register_buffer("w0_norm_sq", torch.tensor(w0_sq, device=device, dtype=dtype))
         self.lora_a = nn.Parameter(torch.empty(self.rank, in_f, device=device, dtype=dtype))
         self.lora_b = nn.Parameter(torch.zeros(out_f, self.rank, device=device, dtype=dtype))
         nn.init.kaiming_uniform_(self.lora_a, a=math.sqrt(5.0))
-
-    def rel_disp_sq(self) -> torch.Tensor:
-        """Exact relative squared Frobenius displacement ``||DeltaW||_F^2 / ||W_0||_F^2`` in ``O(r^2 d)``."""
-        bt_b = self.lora_b.T @ self.lora_b
-        a_at = self.lora_a @ self.lora_a.T
-        disp_sq = (self.scaling * self.scaling) * (bt_b * a_at).sum()
-        return disp_sq / self.w0_norm_sq
 
     def effective_weight(self) -> torch.Tensor:
         return self.base.weight.detach().float() + self.scaling * (self.lora_b @ self.lora_a)
@@ -72,50 +58,6 @@ class PRISMLoRALinear(nn.Module):
     def merge_into_base(self) -> nn.Linear:
         self.base.weight.copy_(self.effective_weight().to(dtype=self.base.weight.dtype))
         return self.base
-
-
-class _EMAClassMeans:
-    """Running EMA class centroids for shift-invariant Session-0 residual geometry."""
-
-    def __init__(self, num_classes: int, feat_dim: int, device: str, momentum: float = 0.9) -> None:
-        self.means = torch.zeros(int(num_classes), int(feat_dim), device=device, dtype=torch.float32)
-        self.seen = torch.zeros(int(num_classes), device=device, dtype=torch.bool)
-        self.momentum = float(momentum)
-
-    def residuals(self, feats: torch.Tensor, labels: torch.Tensor) -> torch.Tensor:
-        with torch.no_grad():
-            f_det = feats.detach().float()
-            for c in labels.unique():
-                ci = int(c.item())
-                m = f_det[labels == ci].mean(dim=0)
-                if not self.seen[ci]:
-                    self.means[ci].copy_(m)
-                    self.seen[ci] = True
-                else:
-                    self.means[ci].mul_(self.momentum).add_(m, alpha=1.0 - self.momentum)
-        return feats.float() - self.means[labels].detach()
-
-
-def pc_kurtosis_loss(res: torch.Tensor, top_k: int = 8, eps: float = 1e-6) -> torch.Tensor:
-    """Rotation-invariant top-k principal-component Smooth-L1 kurtosis loss toward Gaussian 3.0."""
-    zero = res.new_tensor(0.0, dtype=torch.float32)
-    if res.shape[0] < 4:
-        return zero
-    k = min(int(top_k), int(res.shape[0]) - 1, int(res.shape[1]))
-    if k < 1:
-        return zero
-    with torch.no_grad():
-        r64 = res.detach().double()
-        evals, evecs = torch.linalg.eigh(r64 @ r64.T)
-        top_ev = evals[-k:]
-        pos = top_ev > 1e-8
-        if not bool(pos.any()):
-            return zero
-        vk = (r64.T @ evecs[:, -k:][:, pos] / top_ev[pos].sqrt()).float()
-    proj = res @ vk
-    std = proj.pow(2).mean(dim=0, keepdim=True).add(max(1e-5, eps)).sqrt()
-    m4 = (proj / std).pow(4).mean(dim=0)
-    return F.smooth_l1_loss(m4, torch.full_like(m4, 3.0), beta=2.0)
 
 
 def _iter_block_targets(layer: nn.Module, targets: Tuple[str, ...]):
@@ -194,7 +136,6 @@ def adapt_first_session(
 
     attached = attach_prism_lora(clip_model, cfg)
     params: List[nn.Parameter] = attached["params"]
-    disp_mods: List[PRISMLoRALinear] = attached["modules"]
     n_params = int(attached["trainable_params"])
     if not params:
         return {"trainable_params": 0, "inference_extra_params": 0, "final_loss": 0.0}
@@ -209,7 +150,6 @@ def adapt_first_session(
     else:
         nn.init.xavier_uniform_(head)
 
-    ema_means = _EMAClassMeans(len(class_list), feat_dim, device=device, momentum=cfg.ema_momentum) if cfg.kurt_weight > 0.0 else None
     opt = torch.optim.AdamW(
         [{"params": params, "lr": cfg.lr}, {"params": [head], "lr": cfg.head_lr}],
         weight_decay=cfg.weight_decay,
@@ -228,12 +168,6 @@ def adapt_first_session(
             feats = encode_image(clip_model, imgs, normalize=True, pre_projection=cfg.pre_projection, amp=amp)
             logits = float(cfg.logit_scale) * (feats @ F.normalize(head, dim=-1).t())
             loss = F.cross_entropy(logits, y)
-            if ema_means is not None:
-                res = ema_means.residuals(feats, y)
-                loss = loss + float(cfg.kurt_weight) * pc_kurtosis_loss(res, top_k=cfg.kurt_top_k)
-            if disp_mods and cfg.disp_weight > 0.0:
-                disp_reg = sum(m.rel_disp_sq() for m in disp_mods) / float(len(disp_mods))
-                loss = loss + float(cfg.disp_weight) * disp_reg
             opt.zero_grad()
             loss.backward()
             opt.step()

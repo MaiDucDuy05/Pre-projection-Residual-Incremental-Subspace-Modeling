@@ -227,7 +227,7 @@ def test_phase1_prism_lora_step0_identity_gradients_and_merge() -> None:
     with torch.no_grad():
         ref_out = clip.visual_projection(clip.vision_model(pixel_values=x_probe).pooler_output)
 
-    cfg = PRISMLoRAConfig(num_layers=4, epochs=2, kurt_weight=0.05, disp_weight=1.0)
+    cfg = PRISMLoRAConfig(num_layers=4, epochs=2)
     info0 = attach_prism_lora(clip, cfg)
     assert info0["trainable_params"] > 0
     assert info0["inference_extra_params"] == 0
