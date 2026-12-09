@@ -4,10 +4,10 @@ Combines:
   1. Adaptive Schur-Residual Layer-SNR Gate across multi-layer asymmetric features
      (e.g. ``[512, 512, 512, 768]``) or single-layer ``768d`` pre-projection features.
   2. Dimension-invariant regularized visual-text CCA projection (``99%`` energy).
-  3. Clean rank-bounded orthogonal complement (``b_clean``, max rank ``K - 1``),
-     Spill Variance Gate, and spectral-decay weighting.
-  4. Sample-density shrunk QDA with spherical equinorm centroids and Wishart log-det
-     dampening (exact covariance mode for single layer; Chan's low-rank SVD for multi-layer).
+  3. Clean rank-bounded orthogonal complement (``b_clean``, max rank ``K - 1``)
+     and Spill Variance Gate.
+  4. Sample-density shrunk Mahalanobis QDA (exact covariance mode for single layer;
+     Chan's low-rank SVD for multi-layer).
   5. Closed-form Leave-One-Class-Out R^2 & Angular Margin text-logit gating (default ``"joint"``).
 """
 
@@ -20,6 +20,7 @@ import torch.nn as nn
 import torch.nn.functional as F
 
 TEXT_GATE_MODES: Tuple[str, ...] = ("joint", "margin", "loo", "gmean", "none")
+CCA_EPS_MODES: Tuple[str, ...] = ("absolute", "relative")
 
 
 def _unit(x: torch.Tensor, eps: float = 1e-12) -> torch.Tensor:
@@ -49,8 +50,6 @@ def _quad_loglik(
     z_all: torch.Tensor,
     mus: torch.Tensor,
     invs: torch.Tensor,
-    logdets: torch.Tensor,
-    logdet_weight: float = 0.25,
     chunk: int = 1024,
 ) -> torch.Tensor:
     p_mu = torch.einsum("krs,ks->kr", invs, mus)
@@ -59,7 +58,7 @@ def _quad_loglik(
     for s in range(0, len(z_all), chunk):
         z = z_all[s : s + chunk]
         zpz = torch.einsum("br,krs,bs->bk", z, invs, z)
-        out.append(-float(logdet_weight) * logdets[None, :] - 0.5 * (zpz - 2.0 * (z @ p_mu.T) + mu_p_mu[None, :]))
+        out.append(-0.5 * (zpz - 2.0 * (z @ p_mu.T) + mu_p_mu[None, :]))
     return torch.cat(out, dim=0)
 
 
@@ -74,7 +73,7 @@ def _select_layers_snr(
     adaptive_cca_reg: bool,
     snr_thresh: float,
 ) -> Tuple[List[int], List[float]]:
-    """Keep intermediate layers whose Schur residual given the final block has ``SNR >= snr_thresh``."""
+    """Keep blocks whose sequential Schur residual passes a Hotelling-Lawley SNR gate."""
     m_total = len(layer_dims)
     if m_total <= 1 or snr_thresh <= 0.0:
         return list(range(m_total)), [1.0 for _ in range(max(m_total - 1, 0))]
@@ -82,7 +81,6 @@ def _select_layers_snr(
     offsets = [0]
     for ld in layer_dims:
         offsets.append(offsets[-1] + int(ld))
-    d_last = int(layer_dims[-1])
 
     tot = float(total)
     k_cls = max(len(ids), 1)
@@ -98,33 +96,45 @@ def _select_layers_snr(
     raw_means = torch.stack([s1_map[c] / float(max(n_map[c], 1)) for c in ids])
 
     eps_base = max(reg_eps_base, 1.0 / max(n_bar ** 2, 1e-12)) if adaptive_cca_reg else reg_eps_base
-    sl_last = slice(offsets[-2], offsets[-1])
-    cov_ll = cov_xx[sl_last, sl_last] + (eps_base / float(m_total)) * torch.eye(d_last, dtype=torch.double)
-    cov_ll_sym = 0.5 * (cov_ll + cov_ll.T)
+    cond_idx: List[int] = list(range(offsets[-2], offsets[-1]))
+    kept: List[int] = [m_total - 1]
+    snr_by_idx: Dict[int, float] = {}
 
-    kept: List[int] = []
-    snrs: List[float] = []
-    for li in range(m_total - 1):
+    for li in range(m_total - 2, -1, -1):
         sl_i = slice(offsets[li], offsets[li + 1])
-        w = torch.linalg.solve(cov_ll_sym, cov_xx[sl_last, sl_i])
-        sw_r = (
-            sigma_w[sl_i, sl_i]
-            - w.T @ sigma_w[sl_last, sl_i]
-            - sigma_w[sl_i, sl_last] @ w
-            + w.T @ sigma_w[sl_last, sl_last] @ w
-        )
+        d_i = int(layer_dims[li])
+        idx_c = torch.tensor(cond_idx, dtype=torch.long)
+        d_c = int(idx_c.numel())
+
+        cov_cc = cov_xx.index_select(0, idx_c).index_select(1, idx_c) + (eps_base / float(m_total)) * torch.eye(d_c, dtype=torch.double)
+        cov_cc = 0.5 * (cov_cc + cov_cc.T)
+        w = torch.linalg.solve(cov_cc, cov_xx.index_select(0, idx_c)[:, sl_i])
+
+        sw_cc = sigma_w.index_select(0, idx_c).index_select(1, idx_c)
+        sw_ci = sigma_w.index_select(0, idx_c)[:, sl_i]
+        sw_r = sigma_w[sl_i, sl_i] - w.T @ sw_ci - sw_ci.T @ w + w.T @ sw_cc @ w
+        sw_r = 0.5 * (sw_r + sw_r.T)
+
         res_m = (raw_means[:, sl_i] - mean_x[sl_i][None, :]) - (
-            raw_means[:, sl_last] - mean_x[sl_last][None, :]
+            raw_means.index_select(1, idx_c) - mean_x.index_select(0, idx_c)[None, :]
         ) @ w
         diff_r = res_m - res_m.mean(dim=0, keepdim=True)
-        sb_tr = float((diff_r.pow(2).sum() / max(k_cls - 1, 1)).clamp_min(0.0))
-        f_tr = sb_tr / float(sw_r.trace().clamp_min(1e-12))
-        snr = max(0.0, 1.0 - inv_n_mean / max(f_tr, 1e-12))
-        snrs.append(round(snr, 4))
+        sb_r = (diff_r.T @ diff_r) / max(k_cls - 1, 1)
+        sb_r = 0.5 * (sb_r + sb_r.T)
+
+        mean_var_i = float(sw_r.trace().clamp_min(1e-12)) / float(d_i)
+        eps_i = eps_base * mean_var_i * float(m_total)
+        reg_sw = sw_r + eps_i * torch.eye(d_i, dtype=torch.double)
+
+        t2_hl = float(torch.linalg.solve(reg_sw, sb_r).trace().clamp_min(0.0))
+        df_eff = float(torch.linalg.solve(reg_sw, sw_r).trace().clamp_min(1e-12))
+        snr = max(0.0, 1.0 - (inv_n_mean * df_eff) / max(t2_hl, 1e-12))
+        snr_by_idx[li] = round(snr, 4)
         if snr >= snr_thresh:
             kept.append(li)
-    kept.append(m_total - 1)
-    return kept, snrs
+            cond_idx.extend(range(offsets[li], offsets[li + 1]))
+
+    return sorted(kept), [snr_by_idx[i] for i in range(m_total - 1)]
 
 
 def _solve_spill_projection(
@@ -142,21 +152,30 @@ def _solve_spill_projection(
     gamma: float,
     max_r_perp: int,
     adaptive_cca_reg: bool,
-    spec_decay: bool,
-    unit_mean: bool,
     scale_eps_by_layer_dim: Optional[int] = None,
-) -> Tuple[float, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
-    """Compute dimension-invariant CCA + clean rank-bounded ``b_clean`` Spill orthogonal basis."""
+    cca_eps: str = "relative",
+    cca_eps_rel: float = 0.1,
+) -> Tuple[float, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, float, float]:
+    """Compute dimension-invariant CCA + clean rank-bounded ``b_clean`` Spill orthogonal basis.
+
+    ``cca_eps="relative"`` regularizes both CCA covariances with ``cca_eps_rel * tr(Sigma_W) / d``
+    instead of the absolute ``max(reg_eps, 1/n_bar^2)``; the canonical directions then equal the
+    Fisher directions of ``(Sigma_B, Sigma_W + eps I)``, which stays well-posed when ``d`` is large.
+    """
     tot = float(total)
     k_cls = max(len(ids), 1)
     n_bar = tot / float(k_cls)
-    eps_base = max(reg_eps_base, 1.0 / max(n_bar ** 2, 1e-12)) if adaptive_cca_reg else reg_eps_base
+    if cca_eps == "relative":
+        tr_sw = float(g_xx.trace()) - sum(float(s1_map[c].pow(2).sum()) / float(n_map[c]) for c in ids)
+        eps_base = cca_eps_rel * max(tr_sw, 1e-12) / max(total - k_cls, 1) / float(d)
+    else:
+        eps_base = max(reg_eps_base, 1.0 / max(n_bar ** 2, 1e-12)) if adaptive_cca_reg else reg_eps_base
 
     sum_x = sum(s1_map[c] for c in ids)
     mean_x = sum_x / tot
     mean_t = sum_t / tot
     cov_xx_raw = (g_xx / tot) - torch.outer(mean_x, mean_x)
-    if scale_eps_by_layer_dim is not None and 0 < scale_eps_by_layer_dim < d:
+    if cca_eps != "relative" and scale_eps_by_layer_dim is not None and 0 < scale_eps_by_layer_dim < d:
         tr_all_avg = float(cov_xx_raw.trace().clamp_min(1e-12)) / float(d)
         tr_last_avg = float(
             cov_xx_raw[-scale_eps_by_layer_dim:, -scale_eps_by_layer_dim:].trace().clamp_min(1e-12)
@@ -235,22 +254,10 @@ def _solve_spill_projection(
             mean_cca_var = float((rho_r ** 2).mean().clamp_min(1e-12))
             mean_perp_var = float(ev_w_sel.mean().clamp_min(1e-12))
             c_scale = (mean_cca_var / mean_perp_var) ** 0.5
-            if spec_decay:
-                b_sel = ((u_sel.T @ sigma_b) * u_sel.T).sum(dim=1).clamp_min(0.0)
-                w_raw = (ev_w_sel + b_sel).clamp_min(1e-12)
-                w_decay = (w_raw / w_raw.mean().clamp_min(1e-12)).sqrt()
-                g_perp = (gamma * c_scale) * (u_sel * w_decay[None, :])
-            else:
-                g_perp = (gamma * c_scale) * u_sel
+            g_perp = (gamma * c_scale) * u_sel
             g_full = torch.cat([g_cca, g_perp], dim=1)
 
-    if unit_mean:
-        avg_norm = float(raw_means.norm(dim=-1).mean())
-        cls_means = _unit(raw_means) * avg_norm
-    else:
-        cls_means = raw_means
-
-    return n_bar, mean_x, g_full, g_cca, sigma_w, cls_means, raw_means, last_spill, pr_w
+    return n_bar, mean_x, g_full, g_cca, sigma_w, raw_means, last_spill, pr_w
 
 
 def _fit_text_ridge_stats(
@@ -346,19 +353,20 @@ class PRISM(nn.Module):
         max_r_perp: int = 300,
         reg_eps: float = 1e-4,
         adaptive_cca_reg: bool = True,
-        spec_decay: bool = True,
-        unit_mean: bool = True,
-        logdet_weight: float = 0.25,
         scale_cca_reg_by_dim: bool = True,
-        layer_snr_thresh: float = 0.40,
+        layer_snr_thresh: float = 0.25,
         text_logit_weight: float = 0.20,
         text_logit_gate: str = "joint",
         text_embeddings: Optional[torch.Tensor] = None,
+        cca_eps: str = "relative",
+        cca_eps_rel: float = 0.1,
     ) -> None:
         if cov_mode not in ("auto", "exact", "lowrank"):
             raise ValueError(f"Unknown cov_mode {cov_mode!r}; expected 'auto', 'exact', or 'lowrank'")
         if text_logit_gate not in TEXT_GATE_MODES:
             raise ValueError(f"Unknown text_logit_gate {text_logit_gate!r}; expected one of {TEXT_GATE_MODES}")
+        if cca_eps not in CCA_EPS_MODES:
+            raise ValueError(f"Unknown cca_eps {cca_eps!r}; expected one of {CCA_EPS_MODES}")
         super().__init__()
         self.feat_dim = int(feat_dim)
         if layer_dims is not None:
@@ -382,13 +390,12 @@ class PRISM(nn.Module):
         self.max_r_perp = int(max_r_perp)
         self.reg_eps = float(reg_eps)
         self.adaptive_cca_reg = bool(adaptive_cca_reg)
-        self.spec_decay = bool(spec_decay)
-        self.unit_mean = bool(unit_mean)
-        self.logdet_weight = float(logdet_weight)
         self.scale_cca_reg_by_dim = bool(scale_cca_reg_by_dim)
         self.layer_snr_thresh = float(layer_snr_thresh)
         self.text_logit_weight = float(text_logit_weight)
         self.text_logit_gate = str(text_logit_gate)
+        self.cca_eps = str(cca_eps)
+        self.cca_eps_rel = float(cca_eps_rel)
         self.text_embeddings: Optional[torch.Tensor] = None
         if text_embeddings is not None:
             self.set_text_embeddings(text_embeddings)
@@ -559,11 +566,11 @@ class PRISM(nn.Module):
             d_sub = self.feat_dim
 
         scale_dim = dims[-1] if (self.scale_cca_reg_by_dim and len(kept) > 1) else None
-        n_bar, mean_x, g_full, g_cca, sigma_w, cls_means, raw_means, spill, pr_w = _solve_spill_projection(
+        n_bar, mean_x, g_full, g_cca, sigma_w, raw_means, spill, pr_w = _solve_spill_projection(
             ids, self._total, self._n, s1_sub, g_xx_sub, g_xt_sub, self._g_tt, self._sum_t,
             d_sub, self.reg_eps, self.energy_threshold, self.gamma, self.max_r_perp,
-            self.adaptive_cca_reg, self.spec_decay, self.unit_mean,
-            scale_eps_by_layer_dim=scale_dim,
+            self.adaptive_cca_reg,
+            scale_eps_by_layer_dim=scale_dim, cca_eps=self.cca_eps, cca_eps_rel=self.cca_eps_rel,
         )
         self.last_r = int(g_cca.shape[1])
         self.last_r_perp = int(g_full.shape[1] - g_cca.shape[1])
@@ -576,7 +583,7 @@ class PRISM(nn.Module):
         eye = torch.eye(r, dtype=torch.double)
         w_pool = g_full.T @ sigma_w @ g_full
         w_pool = 0.5 * (w_pool + w_pool.T)
-        mus, invs, logdets = [], [], []
+        mus, invs = [], []
         for idx_c, c in enumerate(ids):
             n_c = self._n[c]
             if self.cov_mode == "exact":
@@ -591,11 +598,10 @@ class PRISM(nn.Module):
             sig = (1.0 - sh) * sc_mat + sh * w_pool
             sig = 0.5 * (sig + sig.T) + self.ridge * float(torch.trace(sig)) / max(r, 1) * eye
             chol = torch.linalg.cholesky(sig)
-            logdets.append(2.0 * torch.log(chol.diagonal()).sum())
             invs.append(torch.cholesky_inverse(chol))
-            mus.append((cls_means[idx_c] - mean_x) @ g_full)
+            mus.append((raw_means[idx_c] - mean_x) @ g_full)
 
-        qda = (torch.stack(mus), torch.stack(invs), torch.stack(logdets))
+        qda = (torch.stack(mus), torch.stack(invs))
         self._cache = (mean_x, g_full, qda, g_cca, idx_t, sc)
 
         if self.text_logit_weight > 0.0 and self.text_embeddings is not None:
@@ -620,12 +626,12 @@ class PRISM(nn.Module):
             return torch.zeros(features.shape[0], 0, dtype=features.dtype, device=features.device)
         if self._dirty:
             self._refresh()
-        mean_x, g_full, (mus, invs, logdets), g_cca, idx_t, sc = self._cache
+        mean_x, g_full, (mus, invs), g_cca, idx_t, sc = self._cache
         xf = _flatten_blocks(features.detach().cpu(), layer_dims=self.layer_dims_cfg).double()
         if idx_t is not None:
             xf = xf.index_select(1, idx_t) * sc
         zc = xf - mean_x
-        score = _quad_loglik(zc @ g_full, mus, invs, logdets, logdet_weight=self.logdet_weight, chunk=chunk)
+        score = _quad_loglik(zc @ g_full, mus, invs, chunk=chunk)
         if self.text_logit_weight > 0.0 and self._txt_cache is not None and score.numel() > 0:
             txt_proto_cca, eff_w = self._txt_cache
             score = _fuse_text_logits(score, zc, g_cca, txt_proto_cca, eff_w)

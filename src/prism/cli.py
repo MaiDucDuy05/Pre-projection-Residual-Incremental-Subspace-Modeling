@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import argparse
 
-from .classifier import TEXT_GATE_MODES
+from .classifier import CCA_EPS_MODES, TEXT_GATE_MODES
 from .datasets import DATASET_LOADERS, LAMDA_ARCHIVES
 from .evaluate import format_markdown_report, run_cil_experiment
 from .prompts import PROMPT_PRESETS
@@ -32,9 +32,11 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--prompt-preset", default="clip_auto", choices=PROMPT_PRESETS)
     ap.add_argument("--tta", default="none", choices=TTA_MODES)
     ap.add_argument("--tta-split", default="both", choices=("both", "test"))
-    ap.add_argument("--layer-snr-thresh", type=float, default=0.40)
+    ap.add_argument("--layer-snr-thresh", type=float, default=0.25)
     ap.add_argument("--text-logit-weight", type=float, default=0.20)
     ap.add_argument("--text-logit-gate", default="joint", choices=TEXT_GATE_MODES)
+    ap.add_argument("--cca-eps", default="absolute", choices=CCA_EPS_MODES,
+                    help="CCA regularization: absolute max(1e-4, 1/n_bar^2) or relative 0.1*tr(Sigma_W)/d")
     ap.add_argument("--rank-k", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=128)
     ap.add_argument("--adapt-batch-size", type=int, default=64)
@@ -67,6 +69,7 @@ def main(argv=None) -> None:
         layer_snr_thresh=args.layer_snr_thresh,
         text_logit_weight=args.text_logit_weight,
         text_logit_gate=args.text_logit_gate,
+        cca_eps=args.cca_eps,
         rank_k=args.rank_k,
         batch_size=args.batch_size,
         adapt_batch_size=args.adapt_batch_size,

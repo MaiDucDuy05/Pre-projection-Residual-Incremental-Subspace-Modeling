@@ -106,12 +106,12 @@ def test_exact_equivalence_vs_edca_hybrid_multilayer() -> None:
     tr_s, tr_y, x_te, _, txt = _make_clustered_stream(seed=22, n_classes=6, dims=dims, n_per=32)
     ref = MultiLayerLRResCQDA(
         d_tot, rank_k=8, layer_dims=dims, perp_basis="b_clean",
-        scale_cca_reg_by_dim=True, layer_snr_thresh=0.40,
+        scale_cca_reg_by_dim=True, layer_snr_thresh=0.25,
         text_logit_weight=0.20, text_logit_gate="margin", text_embeddings=txt,
     )
     ours = PRISM(
         d_tot, layer_dims=dims, cov_mode="auto", rank_k=8,
-        scale_cca_reg_by_dim=True, layer_snr_thresh=0.40,
+        scale_cca_reg_by_dim=True, layer_snr_thresh=0.25,
         text_logit_weight=0.20, text_logit_gate="margin", text_embeddings=txt,
     )
     assert ours.cov_mode == "lowrank"
@@ -142,6 +142,54 @@ def test_exact_task_order_invariance_and_rank_bound() -> None:
     assert m_fwd.last_r_perp <= k - 1
 
 
+
+def test_cca_eps_relative_order_invariance_and_validation() -> None:
+    dims = (32, 32, 32, 48)
+    d_tot = sum(dims)
+    tr_s, tr_y, x_te, _, txt = _make_clustered_stream(seed=44, n_classes=6, dims=dims, n_per=32)
+    kw = dict(layer_dims=dims, rank_k=8, text_logit_weight=0.20, text_logit_gate="joint", text_embeddings=txt, cca_eps="relative")
+    m_fwd, m_rev = PRISM(d_tot, **kw), PRISM(d_tot, **kw)
+    for xt, yt in zip(tr_s, tr_y):
+        m_fwd.add_task(xt, yt)
+    for xt, yt in zip(reversed(tr_s), reversed(tr_y)):
+        m_rev.add_task(xt, yt)
+    assert torch.allclose(m_fwd.predict(x_te), m_rev.predict(x_te), atol=1e-5, rtol=1e-5)
+    with pytest.raises(ValueError):
+        PRISM(d_tot, layer_dims=dims, cca_eps="bogus")
+
+
+def test_cca_eps_relative_matches_regularized_fisher_subspace() -> None:
+    """With label-determined text, relative-eps CCA spans the Fisher subspace of (Sigma_B, Sigma_W + eps I)."""
+    from prism.classifier import _solve_spill_projection
+
+    g = torch.Generator().manual_seed(0)
+    d, k, n = 64, 8, 10
+    mus = 0.3 * torch.randn(k, d, generator=g)
+    x = torch.cat([mus[c] + torch.randn(n, d, generator=g) for c in range(k)]).double()
+    y = torch.arange(k).repeat_interleave(n)
+    t = torch.eye(k, 16, dtype=torch.double)[y]
+    ids = list(range(k))
+    s1 = {c: x[y == c].sum(0) for c in ids}
+    out = _solve_spill_projection(
+        ids, len(y), {c: n for c in ids}, s1, x.T @ x, x.T @ t, t.T @ t, t.sum(0), d,
+        1e-4, 0.99, 0.0, 0, True, cca_eps="relative", cca_eps_rel=0.1,
+    )
+    g_cca = out[3]
+
+    means = torch.stack([x[y == c].mean(0) for c in ids])
+    xc = x - means[y]
+    sw = xc.T @ xc / (len(y) - k)
+    diff = means - x.mean(0)
+    sb = n * diff.T @ diff / len(y)
+    ev, u = torch.linalg.eigh(sw + 0.1 * sw.trace() / d * torch.eye(d, dtype=torch.double))
+    wh = u @ torch.diag(ev.rsqrt()) @ u.T
+    _, v = torch.linalg.eigh(wh @ sb @ wh)
+    fisher = wh @ v.flip(1)[:, : g_cca.shape[1]]
+    q_a, _ = torch.linalg.qr(g_cca)
+    q_b, _ = torch.linalg.qr(fisher)
+    assert float(torch.linalg.svdvals(q_a.T @ q_b).min()) > 0.99
+
+
 def test_schur_layer_snr_drops_white_noise_block() -> None:
     torch.manual_seed(44)
     k = 6
@@ -160,7 +208,7 @@ def test_schur_layer_snr_drops_white_noise_block() -> None:
         feat_dim=d + d + 32,
         layer_dims=(d, d, 32),
         rank_k=8,
-        layer_snr_thresh=0.40,
+        layer_snr_thresh=0.25,
         text_logit_gate="joint",
         text_embeddings=txt,
     )
@@ -267,7 +315,7 @@ def test_real_val_cache_regression() -> None:
     te_sp = make_cil_splits(y_te.tolist(), len(order), order, 10, 10, allow_partial_last=True)
 
     clf = PRISM(
-        2048, layer_dims=(512, 512, 512, 512), rank_k=16, layer_snr_thresh=0.40,
+        2048, layer_dims=(512, 512, 512, 512), rank_k=16, layer_snr_thresh=0.25,
         text_logit_weight=0.20, text_logit_gate="joint", text_embeddings=txt,
     )
     res = evaluate_cil_stream(
@@ -279,7 +327,7 @@ def test_real_val_cache_regression() -> None:
         txt,
         layer_indices=(8, 9, 10, 11),
     )
-    assert abs(res["A_last"] - 65.00) < 1e-2
+    assert abs(res["A_last"] - 67.60) < 1e-2
 
 
 def test_spatial_depth_mode_tiny_clip_and_fivecrop() -> None:

@@ -35,7 +35,7 @@ Exact Scatter (768×768)                         Cổng Layer-SNR (Schur) + Chan
          └─────────────────────────────────────────────────────┴──────────────────────► PRISM ◄──────────────────────┘
                                                         ├─ Nhánh CCA điều chuẩn mật độ (ε_X bất biến chiều)
                                                         ├─ Nhánh trực giao sạch b_clean (rank ≤ K-1) + Spill Gate
-                                                        ├─ QDA co rút + Equinorm NC + Wishart log-det (0.25)
+                                                        ├─ QDA co rút + khoảng cách Mahalanobis (+ ridge 0.08)
                                                         └─ Trộn Logit Text cổng đóng joint (R²_loo × Angular Margin)
 ```
 

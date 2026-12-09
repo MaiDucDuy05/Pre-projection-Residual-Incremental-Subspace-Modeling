@@ -125,9 +125,10 @@ def run_cil_experiment(
     prompt_preset: str = "clip_auto",
     tta: str = "none",
     tta_split: str = "both",
-    layer_snr_thresh: float = 0.40,
+    layer_snr_thresh: float = 0.25,
     text_logit_weight: float = 0.20,
     text_logit_gate: str = "joint",
+    cca_eps: str = "absolute",
     rank_k: int = 16,
     batch_size: int = 128,
     adapt_batch_size: int = 64,
@@ -212,6 +213,7 @@ def run_cil_experiment(
         text_logit_weight=text_logit_weight,
         text_logit_gate=text_logit_gate,
         text_embeddings=txt,
+        cca_eps=cca_eps,
     )
     kept_labels: Sequence[Any] = ("patch", *eff_layers) if mode == "spatial_depth" else eff_layers
     metrics = evaluate_cil_stream(clf, tr_x, tr_y, te_x, te_y, txt, layer_indices=kept_labels)
@@ -225,7 +227,7 @@ def run_cil_experiment(
             "mode": mode, "layers": list(eff_layers), "phase1": phase1,
             "prompt_preset": prompt_preset, "tta": tta, "tta_split": tta_split,
             "layer_snr_thresh": layer_snr_thresh, "text_logit_weight": text_logit_weight,
-            "text_logit_gate": text_logit_gate, "rank_k": rank_k, "amp": amp,
+            "text_logit_gate": text_logit_gate, "cca_eps": cca_eps, "rank_k": rank_k, "amp": amp,
         },
         "phase1_info": info,
         "adapt_seconds": adapt_s,
