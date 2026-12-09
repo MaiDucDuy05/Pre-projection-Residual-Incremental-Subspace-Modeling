@@ -35,7 +35,7 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--layer-snr-thresh", type=float, default=0.25)
     ap.add_argument("--text-logit-weight", type=float, default=0.20)
     ap.add_argument("--text-logit-gate", default="joint", choices=TEXT_GATE_MODES)
-    ap.add_argument("--cca-eps", default="absolute", choices=CCA_EPS_MODES,
+    ap.add_argument("--cca-eps", default="relative", choices=CCA_EPS_MODES,
                     help="CCA regularization: absolute max(1e-4, 1/n_bar^2) or relative 0.1*tr(Sigma_W)/d")
     ap.add_argument("--rank-k", type=int, default=16)
     ap.add_argument("--batch-size", type=int, default=128)

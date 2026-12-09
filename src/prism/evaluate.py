@@ -128,7 +128,7 @@ def run_cil_experiment(
     layer_snr_thresh: float = 0.25,
     text_logit_weight: float = 0.20,
     text_logit_gate: str = "joint",
-    cca_eps: str = "absolute",
+    cca_eps: str = "relative",
     rank_k: int = 16,
     batch_size: int = 128,
     adapt_batch_size: int = 64,
